@@ -1,0 +1,89 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Synthetic handwriting test</title>
+<canvas id="paper" data-test-handwriting="true" width="540" height="266"></canvas>
+<script>
+const paper = document.getElementById('paper');
+const ctx = paper.getContext('2d');
+ctx.fillStyle = '#f9fbfa';
+ctx.fillRect(0, 0, paper.width, paper.height);
+ctx.strokeStyle = '#dce7e3';
+for (let x = 0; x < paper.width; x += 18) {
+  ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, paper.height); ctx.stroke();
+}
+for (let y = 0; y < paper.height; y += 18) {
+  ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(paper.width, y); ctx.stroke();
+}
+ctx.strokeStyle = '#142c2a';
+ctx.fillStyle = ctx.strokeStyle;
+ctx.lineWidth = 5;
+ctx.lineCap = ctx.lineJoin = 'round';
+const inkMode = new URLSearchParams(location.search).get('style') === 'ink';
+let points = null;
+const counts = {down: 0, up: 0};
+const drawTime = {firstDown: null, lastUp: null};
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+
+function drawInk(points) {
+  if (points.length < 2) return;
+  // Round the sampled bends while retaining both ends of each pen stroke.
+  for (let pass = 0; pass < 2; pass++) {
+    const rounded = [points[0]];
+    for (let i = 1; i < points.length; i++) {
+      rounded.push(mix(points[i - 1], points[i], .18), mix(points[i - 1], points[i], .82));
+    }
+    rounded.push(points.at(-1));
+    points = rounded;
+  }
+  const lengths = [0];
+  for (let i = 1; i < points.length; i++) {
+    lengths.push(lengths[i - 1] + Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]));
+  }
+  const total = lengths.at(-1);
+  if (!total) return;
+  const [dx, dy] = points.at(-1).map((end, axis) => end - points[0][axis]);
+  const fallingLeft = dx < -8 && dy > 8;
+  const fallingRight = dx > 8 && dy > 8;
+  const taper = fallingLeft || fallingRight ? .33 : .17;
+  ctx.beginPath();
+  for (let i = 1; i < points.length; i++) {
+    const distance = lengths[i] - lengths[i - 1];
+    const steps = Math.ceil(distance / .7);
+    for (let j = 0; j <= steps && steps > 0; j++) {
+      const t = j / steps;
+      const progress = (lengths[i - 1] + distance * t) / total;
+      const [x, y] = mix(points[i - 1], points[i], t);
+      const swell = Math.sin(Math.PI * progress) ** .7;
+      const lift = Math.min(1, (1 - progress) / taper);
+      const radius = .55 + lift * (1.35 + 1.05 * swell + (fallingRight ? 1.1 * progress : 0));
+      ctx.moveTo(x + radius, y);
+      ctx.arc(x, y, radius, 0, 2 * Math.PI);
+    }
+  }
+  ctx.fill();
+}
+
+paper.addEventListener('mousedown', e => {
+  drawTime.firstDown ??= performance.now();
+  points = [[e.offsetX, e.offsetY]];
+  counts.down++;
+  ctx.beginPath(); ctx.moveTo(e.offsetX, e.offsetY);
+});
+paper.addEventListener('mousemove', e => {
+  if (!points) return;
+  if (inkMode) {
+    points.push([e.offsetX, e.offsetY]);
+    return;
+  }
+  ctx.lineTo(e.offsetX, e.offsetY); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(e.offsetX, e.offsetY);
+});
+paper.addEventListener('mouseup', () => {
+  if (points) {
+    if (inkMode) drawInk(points);
+    counts.up++;
+    drawTime.lastUp = performance.now();
+  }
+  points = null;
+});
+</script>

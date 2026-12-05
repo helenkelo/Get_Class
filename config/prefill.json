@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "account": {"alias": "main", "session": "dpapi_cookies"},
+  "platforms": ["jielong", "wps", "tencent"],
+  "optional_fill": true,
+  "wps_draft_mode": "continue",
+  "test_signature": "一",
+  "personal": {
+    "姓名": "测试用户",
+    "班级": "测试班级",
+    "学号": "S00000000",
+    "学院": ["计算机学院"],
+    "联系电话": "00000000000",
+    "备注": "无"
+  },
+  "rules": [
+    {"match": ["姓名", "名字", "请填写姓名"], "from": "姓名", "required": true},
+    {"match": ["班级", "班级/部门"], "from": "班级"},
+    {"match": ["学号", "学生编号", "学号/员工工号"], "from": "学号"},
+    {"match": ["学院", "院系", "所属学院"], "from": "学院", "random_when_missing": true},
+    {"match": ["联系电话", "手机号", "电话"], "from": "联系电话"},
+    {"match": ["性别"], "random_when_missing": true, "fill_optional": true},
+    {"match": ["意向", "意向部门", "选择方向"], "random_when_missing": true, "fill_optional": true},
+    {"match": ["备注"], "from": "备注", "required": true},
+    {"match": ["签名"], "kind": "signature", "fill_optional": false}
+  ]
+}

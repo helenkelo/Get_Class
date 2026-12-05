@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "form-automation"
+version = "0.1.0"
+description = "Configuration-driven, isolated automation of authorized test forms"
+requires-python = ">=3.12"
+dependencies = ["DrissionPage==4.1.1.4", "tzdata>=2025.2; sys_platform == 'win32'"]
+
+[project.scripts]
+form-automation = "form_automation.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+form_automation = ["adapters/*.js", "test_scope.json"]

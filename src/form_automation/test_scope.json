@@ -1,0 +1,43 @@
+{
+  "SUBMIT": {
+    "tencent": "https://docs.qq.com/form/page/EXAMPLETENCENTSUBMIT",
+    "wps": "https://f.wps.cn/g/EXAMPLEWPSSUBMIT/",
+    "jielong": "https://jielong.com/s/EXAMPLEJIELONGSUBMIT"
+  },
+  "INSPECT": {
+    "tencent": "https://docs.qq.com/form/page/EXAMPLETENCENTINSPECT",
+    "wps": "https://f.wps.cn/g/EXAMPLEWPSINSPECT/",
+    "jielong": "https://jielong.com/s/EXAMPLEJIELONGINSPECT",
+    "jielong_view": "https://jielong.com/s/EXAMPLEJIELONGREADONLY",
+    "tencent_course": "https://docs.qq.com/form/page/EXAMPLETENCENTREADONLY"
+  },
+  "LANDINGS": {
+    "https://docs.qq.com/form/page/EXAMPLETENCENTSUBMIT": [
+      "https://docs.qq.com/form/page/EXAMPLETENCENTSUBMIT#/fill",
+      "https://docs.qq.com/form/page/EXAMPLETENCENTSUBMIT#/fill-detail"
+    ],
+    "https://docs.qq.com/form/page/EXAMPLETENCENTINSPECT": [
+      "https://docs.qq.com/form/page/EXAMPLETENCENTINSPECT#/fill"
+    ],
+    "https://f.wps.cn/g/EXAMPLEWPSSUBMIT/": [
+      "https://f.wps.cn/ksform/w/write/EXAMPLEWPSSUBMIT",
+      "https://f.wps.cn/ksform/w/seq/EXAMPLEWPSSUBMIT",
+      "https://f.wps.cn/ksform/w/seq/EXAMPLEWPSSUBMIT#routePromt",
+      "https://f.wps.cn/ksform/w/write/EXAMPLEWPSSUBMIT?solitaire=1#routePromt"
+    ],
+    "https://f.wps.cn/g/EXAMPLEWPSINSPECT/": [
+      "https://f.wps.cn/ksform/w/write/EXAMPLEWPSINSPECT",
+      "https://f.wps.cn/ksform/w/seq/EXAMPLEWPSINSPECT"
+    ],
+    "https://jielong.com/s/EXAMPLEJIELONGSUBMIT": [
+      "https://i.jielong.com/c/EXAMPLELANDINGSUBMIT",
+      "https://i.jielong.com/submit-success?threadType=5&threadId=000000000&groupId=0"
+    ],
+    "https://jielong.com/s/EXAMPLEJIELONGINSPECT": [
+      "https://i.jielong.com/fb/EXAMPLELANDINGINSPECT"
+    ],
+    "https://docs.qq.com/form/page/EXAMPLETENCENTREADONLY": [
+      "https://docs.qq.com/form/page/EXAMPLETENCENTREADONLY#/blankpage?type=not_start_collecting"
+    ]
+  }
+}

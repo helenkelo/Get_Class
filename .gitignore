@@ -1,0 +1,14 @@
+**/__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.runtime/
+artifacts/
+config/*.json
+!config/prefill.json
+*.dpapi
+*.sqlite3
+*.db
+*.log
+.env
+tests/records/
