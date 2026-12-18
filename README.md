@@ -1,8 +1,8 @@
 # 自动化填表格
 
-一个配置驱动的 Windows 表单自动化工具，用于在明确授权和可核验的页面范围内完成题目提取、字段匹配、填写、回读和提交控制。内置腾讯文档、WPS 和接龙三类平台适配器。
+一个配置驱动的 Windows 表单自动化工具，用于在明确授权和可核验的页面范围内完成题目提取、字段匹配、填写、回读和提交控制。内置腾讯文档、WPS、接龙和问卷星四类平台适配器。
 
-本仓库是可复用的脱敏快照：只包含源码、通用配置模板和自动化测试，不包含真实表单链接、个人信息、登录态、运行日志、提交记录、附件、Git 历史或本机路径。
+本仓库是可复用的脱敏快照：只包含源码、通用配置模板和自动化测试，不包含真实表单链接、个人信息、登录态、运行日志、提交记录、附件或本机路径。
 
 ## 主要能力
 
@@ -32,7 +32,7 @@ python -m venv .venv
 
 ## 配置
 
-[`config/prefill.json`](config/prefill.json) 仅包含合成示例值。使用前请在本地替换为获授权的测试数据，且不要提交真实姓名、学号、电话、表单链接或账号信息。
+[`config/prefill.json`](config/prefill.json) 的个人字段已留空。先运行 `Copy-Item config/prefill.json config/local.json`，在本地副本中填入获授权的测试数据，且不要提交真实姓名、学号、电话、表单链接或账号信息。
 
 [`src/form_automation/test_scope.json`](src/form_automation/test_scope.json) 中的链接均为占位符。旧 `run` 命令只允许执行该范围文件中登记的测试地址；新 `template` 和 `schedule` 命令只对命令行中显式传入的链接生成直接任务。
 
@@ -49,8 +49,8 @@ python -m venv .venv
 ```powershell
 .\run.ps1 template `
   --url "<已授权的测试链接>" `
-  --at "2026-12-06 09:00" `
-  --base-config config/prefill.json `
+  --at "<YYYY-MM-DD HH:mm:ss>" `
+  --base-config config/local.json `
   --out config/generated.json
 ```
 
@@ -60,13 +60,13 @@ python -m venv .venv
 .\run.ps1 schedule --config config/generated.json
 ```
 
-直接执行显式链接：
+先对显式链接做只读检查。确认账号、时间和题目无误，并获得提交授权后，去掉 `--inspect-only` 即可执行填写和提交。
 
 ```powershell
 .\run.ps1 schedule `
   --url "<已授权的测试链接>" `
-  --config config/prefill.json `
-  --at now
+  --config config/local.json `
+  --at now --inspect-only
 ```
 
 更多参数可通过下列命令查看：
@@ -77,16 +77,13 @@ python -m venv .venv
 .\run.ps1 schedule --help
 ```
 
-## 测试
+## 定时与回执
 
-仓库包含不访问线上平台的单元和流程测试：
+调度器收到结果就会唤醒。普通题批量回读，平台自定义控件单独核验。账号相同的任务仍然串行执行。使用北京时间预约时可指定到秒，过期的预约会立即执行。
 
-```powershell
-$env:PYTHONPATH = "src"
-.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
-```
+运行目录下的 summary.json 记录任务开始、主点击和回执时间。未提交或缺少明确成功回执时，浏览器会保留供人工核对。仅在单份任务得到明确的再次提交授权时使用 --allow-repeat-once。即使上次回执不明，此参数也允许再尝试一次。
 
-线上验收必须另用真实授权链接、真实账号和真实页面回执执行，不得把本地测试页面、mock 或模拟结果当作平台验收。
+线上验收需使用真实授权页面、账号和平台回执。公开版不包含私人测试地址或历史授权。详见[架构说明](docs/architecture.md)。
 
 ## 安全边界
 
@@ -100,7 +97,7 @@ $env:PYTHONPATH = "src"
 
 ```text
 src/form_automation/
-  adapters/       腾讯、WPS、接龙适配器
+  adapters/       腾讯、WPS、接龙和问卷星适配器
   cli.py          命令行入口
   configuration.py 配置校验与展开
   runner.py       独立进程调度
@@ -112,4 +109,3 @@ config/           通用配置模板
 data/             合成测试数据
 tests/            单元与流程测试
 ```
-

@@ -86,3 +86,11 @@ class CookieVault:
         temporary = self.path.with_suffix(".new")
         temporary.write_bytes(encrypted)
         temporary.replace(self.path)
+
+
+def expiry_summary(cookies, due):
+    if not cookies:
+        return "无已保存会话，启动时检查登录"
+    expiry = [float(c.get("expires") or -1) for c in cookies]
+    early = sum(0 < t <= due.timestamp() for t in expiry)
+    return f"到点前过期 {early} 项，无固定期限 {sum(t <= 0 for t in expiry)} 项，登录以页面为准"

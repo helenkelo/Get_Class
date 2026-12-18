@@ -19,6 +19,10 @@ class StateStore:
             CREATE TABLE IF NOT EXISTS submissions (
                 receipt TEXT PRIMARY KEY, status TEXT NOT NULL, attempts INTEGER NOT NULL,
                 updated TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS submission_attempts (
+                receipt TEXT NOT NULL, attempt INTEGER NOT NULL, run_id TEXT,
+                status TEXT NOT NULL, updated TEXT NOT NULL,
+                PRIMARY KEY(receipt, attempt));
             """)
 
     @contextmanager
@@ -46,22 +50,33 @@ class StateStore:
             row = db.execute("SELECT status FROM submissions WHERE receipt=?", (receipt,)).fetchone()
         return row[0] if row else None
 
-    def claim_submission(self, receipt: str, allow_repeat: bool, repeat_after_unknown: bool = False):
+    def claim_submission(self, receipt: str, allow_repeat: bool, repeat_after_unknown: bool = False,
+                         *, run_id: str | None = None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            prior = db.execute("SELECT status,attempts FROM submissions WHERE receipt=?", (receipt,)).fetchone()
+            prior = db.execute("SELECT status,attempts,updated FROM submissions WHERE receipt=?", (receipt,)).fetchone()
             if prior and (
                 (prior[0] == "success" and not allow_repeat)
                 or (prior[0] not in ("success", "rejected") and not repeat_after_unknown)
             ):
                 raise SafetyError("Prior submission exists or outcome is uncertain; manual reconciliation required")
             attempts = prior[1] + 1 if prior else 1
+            if prior:
+                db.execute("INSERT OR IGNORE INTO submission_attempts VALUES (?,?,NULL,?,?)",
+                           (receipt, prior[1], prior[0], prior[2]))
+            now = datetime.now(timezone.utc).isoformat()
             db.execute("INSERT INTO submissions VALUES (?,?,?,?) ON CONFLICT(receipt) DO UPDATE SET status=excluded.status, attempts=excluded.attempts, updated=excluded.updated",
-                       (receipt, "pending", attempts, datetime.now(timezone.utc).isoformat()))
+                       (receipt, "pending", attempts, now))
+            db.execute("INSERT INTO submission_attempts VALUES (?,?,?,?,?)",
+                       (receipt, attempts, run_id, "pending", now))
 
     def submission_outcome(self, receipt: str, outcome: str):
         with self.connect() as db:
-            db.execute("UPDATE submissions SET status=?,updated=? WHERE receipt=?", (outcome, datetime.now(timezone.utc).isoformat(), receipt))
+            now = datetime.now(timezone.utc).isoformat()
+            db.execute("UPDATE submissions SET status=?,updated=? WHERE receipt=?", (outcome, now, receipt))
+            db.execute("UPDATE submission_attempts SET status=?,updated=? WHERE receipt=? AND attempt="
+                       "(SELECT attempts FROM submissions WHERE receipt=?)",
+                       (outcome, now, receipt, receipt))
 
     def reconcile(self, receipt: str, outcome: str):
         if outcome not in ("success", "not_submitted"):

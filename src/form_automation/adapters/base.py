@@ -5,6 +5,9 @@ from ..contracts import Choice, Decision, Field, Form, PageState
 from ..safety import SafetyError, SUBMIT, dynamic_landing_allowed, landing_allowed
 
 
+_PARSE_SCRIPT = Path(__file__).with_name("parse.js").read_text(encoding="utf-8")
+
+
 class DOMAdapter:
     defaults: dict = {}
 
@@ -31,22 +34,30 @@ class DOMAdapter:
         return PageState.OPEN if form.complete and form.fields else PageState.UNKNOWN
 
     def page_alert_state(self) -> PageState | None:
-        text = self.browser.js("return document.body?.innerText || ''; ") or ""
         security_selector = self.profile.get("security_selector", "iframe[src*='captcha'],[data-captcha],.tcaptcha-popup")
-        if security_selector and self.visible(security_selector):
+        # Check one live document and transfer only the matching state.
+        signal = self.browser.js("""
+        const [selector, groups] = arguments;
+        const text = document.body?.innerText || '';
+        if (selector && [...document.querySelectorAll(selector)].some(e =>
+            e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'))
+            return 'security';
+        return groups.find(([name, terms]) => terms.some(term => text.includes(term)))?.[0] || 'clear';
+        """, security_selector, [[name, self.profile.get(name + "_text", [])]
+                                for name in ("security", "login", "manual", "closed", "not_started")])
+        if signal == "security":
             return PageState.BLOCKED
-        if any(t in text for t in self.profile.get("security_text", [])):
-            return PageState.BLOCKED
-        if urlsplit(self.browser.url).hostname in self.profile.get("login_hosts", []):
+        hosts = self.profile.get("login_hosts", [])
+        if signal == "login" or (hosts and urlsplit(self.browser.url).hostname in hosts):
             return PageState.LOGIN
-        if any(t in text for t in self.profile.get("login_text", [])):
-            return PageState.LOGIN
-        if any(t in text for t in self.profile.get("manual_text", [])):
+        if signal == "manual":
             return PageState.MANUAL
-        if any(t in text for t in self.profile.get("closed_text", [])):
+        if signal == "closed":
             return PageState.CLOSED
-        if any(t in text for t in self.profile.get("not_started_text", [])):
+        if signal == "not_started":
             return PageState.NOT_STARTED_VISIBLE if self.fields().fields else PageState.NOT_STARTED_HIDDEN
+        if signal != "clear":
+            raise SafetyError("Page alert check did not return a valid state")
         if self.profile.get("availability") == "not_started_hidden":
             return PageState.NOT_STARTED_HIDDEN
         if self.profile.get("availability") == "not_started_visible":
@@ -85,7 +96,7 @@ class DOMAdapter:
         return fields[0]
 
     def fields(self) -> Form:
-        parsed = self.browser.js(Path(__file__).with_name("parse.js").read_text(encoding="utf-8"), self.profile)
+        parsed = self.browser.js(_PARSE_SCRIPT, self.profile)
         fields = [Field(**{**v, "choices": [Choice(**c) for c in v.get("choices", [])]}) for v in parsed["fields"]]
         for f in fields:
             completion = self.profile.get("manual_completion_selectors", {}).get(f.label)
@@ -96,7 +107,7 @@ class DOMAdapter:
     def prepare_fields(self) -> Form:
         form = self.fields()
         for f in form.fields:
-            if f.kind in ("single", "multi") and not f.choices and f.editable:
+            if f.required is not False and f.kind in ("single", "multi") and not f.choices and f.editable:
                 if not self.browser.js("return document.querySelector(arguments[0])?.getAttribute('role')==='combobox';", f.selector):
                     continue
                 programmatic = self._open_dropdown_without_scroll(f.selector)
@@ -276,10 +287,34 @@ class DOMAdapter:
             raise ValueError("Unsupported field requires manual input")
 
     def verify(self, decisions: list[Decision]) -> list[str]:
+        matched = [d for d in decisions if d.matched]
+        checks = [
+            dict(selector=d.field.selector, kind=d.field.kind, expected=d.value,
+                 choices=[dict(label=c.label, selector=c.selector) for c in d.field.choices])
+            for d in matched if d.strategy != "manual"
+        ]
+        # One result per ordinary field, in order. Custom controls still need
+        # their own readback. Never accept a missing or truncated response.
+        results = self.browser.js("""
+        return arguments[0].map(({selector, kind, expected, choices}) => {
+            const e = document.querySelector(selector);
+            if (!e) return false;
+            if (e.getAttribute('role') === 'combobox') return 'combobox';
+            if (kind === 'text') return e.value === expected && (!e.checkValidity || e.checkValidity());
+            if (e.tagName === 'SELECT')
+                return JSON.stringify([...e.selectedOptions].map(o => o.label.trim()).sort())
+                    === JSON.stringify([...expected].sort());
+            return choices.length > 0 && choices.every(c => {
+                const n = document.querySelector(c.selector);
+                return !!n && n.checked === expected.includes(c.label);
+            });
+        });
+        """, checks) if checks else []
+        if not isinstance(results, list) or len(results) != len(checks):
+            raise SafetyError("Incomplete field verification response")
+        statuses = iter(results)
         issues = []
-        for d in decisions:
-            if not d.matched:
-                continue
+        for d in matched:
             f = d.field
             if d.strategy == "manual":
                 fresh = next((item for item in self.fields().fields if item.key == f.key), None)
@@ -287,24 +322,28 @@ class DOMAdapter:
                     issues.append(f.label)
                 elif f.kind in ("text", "single", "multi", "file"):
                     valid = self.browser.js("const e=document.querySelector(arguments[0]);return !!e&&(!e.checkValidity||e.checkValidity());", f.selector)
-                    if not valid: issues.append(f.label)
+                    if not valid:
+                        issues.append(f.label)
                 continue
-            if self.browser.js("return document.querySelector(arguments[0])?.getAttribute('role')==='combobox';", f.selector):
+            status = next(statuses)
+            if status == "combobox":
                 current = self._combobox_text(f.selector)
-                expected = list(d.value)
-                if not all(str(value) in current for value in expected):
+                if not all(str(value) in current for value in d.value):
                     issues.append(f.label)
-                continue
-            ok = self.browser.js("""
-            const e=document.querySelector(arguments[0]), kind=arguments[1], expected=arguments[2], choices=arguments[3];
-            if(!e)return false;
-            if(kind==='text')return e.value===expected && (!e.checkValidity||e.checkValidity());
-            if(e.tagName==='SELECT')return JSON.stringify([...e.selectedOptions].map(o=>o.label.trim()).sort())===JSON.stringify([...expected].sort());
-            return choices.every(c=>{const n=document.querySelector(c.selector);return n&&n.checked===expected.includes(c.label);});
-            """, f.selector, f.kind, d.value, [{"label": c.label, "selector": c.selector} for c in f.choices])
-            if not ok:
+            elif status is not True:
                 issues.append(f.label)
         return issues
+
+    def click_submit(self, button, **kwargs):
+        return self.dispatch_submit(button.click, **kwargs)
+
+    def dispatch_submit(self, click, **kwargs):
+        if getattr(self, "_submit_attempted", False):
+            raise SafetyError("已尝试提交，禁止再次点击")
+        self._submit_attempted = True
+        if getattr(self, "timing", None):
+            return self.timing.primary_click(click, **kwargs)
+        return click(**kwargs)
 
     def submit(self):
         selector = self.profile.get("submit_selector")
@@ -313,7 +352,9 @@ class DOMAdapter:
         count = self.browser.js("return [...document.querySelectorAll(arguments[0])].filter(e=>e.getClientRects().length&&!e.disabled).length;", selector)
         if count != 1:
             raise ValueError("Submit button is not uniquely visible and enabled")
-        self.browser.click(selector)
+        button = self.element_if_unique(self.browser.tab, selector)
+        if not button or not self.click_submit(button, timeout=2):
+            raise SafetyError("提交按钮点击未能确认")
 
     def outcome(self) -> str:
         def matches(rule):

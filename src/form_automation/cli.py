@@ -14,6 +14,8 @@ def parser():
     p = argparse.ArgumentParser(prog="form-automation", description="Configuration-driven form templates, scheduled submission and account sessions")
     p.add_argument("--version", action="version", version="0.1.0")
     sub = p.add_subparsers(dest="command", required=True)
+    review = sub.add_parser("review", help="本机解密查看随机与非精确答案")
+    review.add_argument("run_id")
     sub.add_parser("doctor", help="Read-only local environment inspection")
     template = sub.add_parser("template", help="Login, extract fields and write one configuration per URL")
     template.add_argument("--url", action="append", required=True, help="Form URL; repeat for up to two URLs")
@@ -24,11 +26,12 @@ def parser():
     template.add_argument("--replace-output", action="store_true", help="Replace existing generated configuration files")
     schedule = sub.add_parser("schedule", help="Run one or more configurations, or URLs with prefill information")
     schedule.add_argument("--url", nargs="+", default=[], help="Target URLs when not using generated configurations")
+    schedule.add_argument("--inspect-only", action="store_true", help="Read the page without filling or submitting")
     schedule.add_argument("--config", nargs="+", default=[], help="One or more configuration files or base prefill files")
     schedule.add_argument("--at", nargs="+", default=[],
-                          help="Start times as YYYY-MM-DD HH:MM (24-hour) or 'now'; one value can apply to all")
+                          help="Start times as YYYY-MM-DD HH:MM[:SS] (24-hour) or 'now'; one value can apply to all")
     schedule.add_argument("--allow-repeat-once", action="store_true",
-                          help="Explicitly permit one successful test task to submit again; applies to exactly one task")
+                          help="允许单个已授权表单尝试提交一次，可重新指定时间，历史回执不明也可运行")
     account = sub.add_parser("account", help="Login or logout an account for a platform")
     account.add_argument("action", choices=("login", "logout"))
     account.add_argument("--platform", required=True, choices=("tencent", "wps", "jielong"))
@@ -60,7 +63,9 @@ def parser():
         if name == "cancel":
             cmd.add_argument("--task", help="One task; omit to cancel all tasks in the run")
         if name == "reconcile":
-            cmd.add_argument("--task", required=True)
+            target = cmd.add_mutually_exclusive_group(required=True)
+            target.add_argument("--task")
+            target.add_argument("--url", help="Exact URL used with schedule --url and the same base configuration")
             cmd.add_argument("--outcome", choices=("success", "not_submitted"), required=True)
             cmd.add_argument("--verified-manually", action="store_true", required=True,
                              help="Confirm that you checked the actual platform record")
@@ -81,6 +86,8 @@ def doctor():
 
 def inspect_adapter(url):
     host = (urlsplit(url).hostname or "").lower()
+    if host in ("www.wjx.top", "www.wjx.cn", "v.wjx.cn"):
+        return "form_automation.adapters.wjx:WjxAdapter"
     if host == "docs.qq.com":
         return "form_automation.adapters.tencent:TencentAdapter"
     if host == "f.wps.cn":
@@ -134,7 +141,7 @@ def main(argv=None):
                         print("  无", flush=True)
                     for item in result["preview"]:
                         value = item["value"] if not isinstance(item["value"], list) else "、".join(map(str, item["value"]))
-                        print(f"  {item['field']} → {value}（{'必填' if item['required'] else '选填'}，{item['strategy']}）", flush=True)
+                        print(f"  {item['field']} → {value}（{'必填' if item['required'] else '选填'}，题名{item['field_match']}，答案 {item['strategy']}）", flush=True)
                     print("未匹配必填项：", flush=True)
                     if not result["needs_input"]:
                         print("  无", flush=True)
@@ -152,11 +159,22 @@ def main(argv=None):
                 if index < len(args.url):
                     print("\n----------------------------------------\n", flush=True)
             return 0 if failed == 0 else 2
+        if args.command == "review":
+            from .sessions import _dpapi
+            identifier(args.run_id, "run_id")
+            directory = load("config/prefill.json").path("artifacts_dir") / args.run_id
+            files = list(directory.glob("*/review.dpapi"))
+            if not files:
+                print("没有复盘记录")
+            for path in files:
+                print(path.parent.name, _dpapi(path.read_bytes(), False).decode())
+            return 0
         if args.command == "schedule":
             from .operations import format_schedule_output, schedule_configs
             run_id, combined, results = schedule_configs(
                 args.config, args.url, args.config if args.url else [], args.at,
                 allow_repeat_once=args.allow_repeat_once,
+                inspect_only=args.inspect_only,
             )
             format_schedule_output(run_id, combined, results)
             return 0 if all(result.status in (ResultState.SUCCESS, ResultState.FILLED, ResultState.INSPECTED) for result in results) else 2
@@ -234,7 +252,11 @@ def main(argv=None):
             (directory / f"{args.task or 'all'}.cancel").touch()
             print("Cancellation requested")
         elif args.command == "reconcile":
-            tasks = [t for t in settings.tasks if t["id"] == args.task]
+            if args.url:
+                from .operations import build_url_schedule
+                tasks = build_url_schedule([args.url], [args.config], ["now"]).tasks
+            else:
+                tasks = [t for t in settings.tasks if t["id"] == args.task]
             if not tasks:
                 raise ConfigError("Unknown task id")
             from .sessions import AccountLease, AccountBusy

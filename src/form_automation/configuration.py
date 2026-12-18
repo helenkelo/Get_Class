@@ -76,16 +76,18 @@ class Settings:
 
 
 ADAPTERS = {
+    "wjx": "form_automation.adapters.wjx:WjxAdapter",
     "tencent": "form_automation.adapters.tencent:TencentAdapter",
     "wps": "form_automation.adapters.wps:WPSAdapter",
     "jielong": "form_automation.adapters.jielong:JielongAdapter",
 }
 PLACEHOLDER_URLS = {
+    "wjx": "https://www.wjx.top/vm/profile-template",
     "tencent": "https://docs.qq.com/form/page/profile-template",
     "wps": "https://f.wps.cn/g/profile-template/",
     "jielong": "https://jielong.com/s/profile-template",
 }
-TEST_SIGNATURE_GLYPHS = set("山水永傻瓜1一")
+TEST_SIGNATURE_GLYPHS = set("山水永傻瓜1一丶")
 
 
 def _list(value: Any, name: str) -> list:
@@ -132,7 +134,7 @@ def _short_rule(raw: dict, personal: dict, index: int, optional_default: bool | 
             ["exact"] if kind in ("signature", "location", "file") else ["exact", "fuzzy"],
         ),
     }
-    for name in ("value", "default", "random", "text_candidates", "text_candidate_sources"):
+    for name in ("key", "value", "default", "random", "text_candidates", "text_candidate_sources"):
         if name == "value":
             if _present(value):
                 rule["value"] = value
@@ -144,25 +146,39 @@ def _short_rule(raw: dict, personal: dict, index: int, optional_default: bool | 
 
 
 def _test_signature_profile(value: Any) -> dict:
+    dot_aliases = ("dot", "点", "一点")
     if value is None:
         return {}
     if isinstance(value, str):
         if value in ("line", "横线"):
             mode, text, cursive = "line", "", True
+        elif value in dot_aliases:
+            mode, text, cursive = "glyphs", "丶", False
         else:
             mode, text, cursive = "glyphs", value, True
     else:
         rule = object_at(value, "test_signature")
         mode = rule.get("mode", "glyphs")
-        require(mode in ("line", "glyphs"), "test_signature.mode must be line or glyphs")
+        require(mode in ("dot", "line", "glyphs"), "test_signature.mode must be dot, line or glyphs")
         text = rule.get("text", "")
         cursive = rule.get("cursive", True)
+        require(type(cursive) is bool, "test_signature.cursive must be boolean")
+        if "style" in rule:
+            style = rule["style"]
+            require(style in ("regular", "cursive", "工整", "连笔"),
+                    "test_signature.style must be regular, cursive, 工整 or 连笔")
+            styled_cursive = style in ("cursive", "连笔")
+            require("cursive" not in rule or cursive == styled_cursive,
+                    "test_signature.style conflicts with test_signature.cursive")
+            cursive = styled_cursive
+    if mode == "dot" or (mode == "glyphs" and text in dot_aliases):
+        mode, text = "glyphs", "丶"
     require(type(cursive) is bool, "test_signature.cursive must be boolean")
     if mode == "line":
         text = ""
     else:
         require(isinstance(text, str) and 1 <= len(text) <= 8 and set(text) <= TEST_SIGNATURE_GLYPHS,
-                "test_signature text must use 1-8 built-in test glyphs: 山水永傻瓜1一")
+                "test_signature text must use 1-8 built-in test glyphs: 山水永傻瓜1一丶")
     return {
         "synthetic_special_fields": True,
         "test_handwriting": True,
@@ -188,7 +204,7 @@ def expand_short_config(config: dict) -> dict:
         session = account.get("session", "dpapi_cookies")
     identifier(alias, "account alias")
     platforms = _list(source.get("platforms", list(ADAPTERS)), "platforms")
-    optional_default = source.get("optional_fill")
+    optional_default = source.get("optional_fill", False)
     require(optional_default is None or type(optional_default) is bool,
             "optional_fill must be boolean")
     rules = [
@@ -196,6 +212,19 @@ def expand_short_config(config: dict) -> dict:
         for index, rule in enumerate(source["rules"], 1)
     ]
     signature_profile = _test_signature_profile(source.get("test_signature"))
+    defaults = {"single": {}, "multi": {"count": 2}, "text": {"choices": ["同意", "其他"]}}
+    defaults.update(object_at(source.get("random_by_kind", {}), "random_by_kind"))
+    for kind, settings in defaults.items():
+        require(kind in ("single", "multi", "text"), "Unsupported random_by_kind type")
+        settings = object_at(settings, "random_by_kind entry")
+        rules.append({
+            "label": f"@{kind}", "kind": kind, "fallback": True, "required": False,
+            "fill_optional": settings.get("fill_optional", bool(optional_default)),
+            "strategies": ["random"], "random": {
+                "count": settings.get("count", 2 if kind == "multi" else 1),
+                **({"choices": settings["choices"]} if "choices" in settings else {}),
+            },
+        })
     draft_mode = source.get("wps_draft_mode", "manual")
     require(draft_mode in ("manual", "discard", "continue"),
             "wps_draft_mode must be manual, discard, or continue")
@@ -220,7 +249,8 @@ def expand_short_config(config: dict) -> dict:
             "allow_repeat": False,
             "schedule": dict(schedule),
             "refresh": {"enabled": False},
-            "retry": {"preparation_attempts": 2, "backoff_seconds": 2},
+            "opening_refresh": deepcopy(source.get("opening_refresh", {})),
+            "retry": {"preparation_attempts": 1, "backoff_seconds": 2},
             "timeout_seconds": 720,
             "login_timeout_seconds": 180,
             "manual_timeout_seconds": 0,
@@ -319,6 +349,8 @@ def load(path: str | Path) -> Settings:
         raise ConfigError("Cannot read JSON configuration") from exc
     config = expand_short_config(config)
     validate(config)
+    for task in config["tasks"]:
+        task.pop("_repeat_once", None)  # Only the current CLI invocation can grant this.
     settings = Settings(path, config)
     runtime, artifacts = settings.path("runtime_dir"), settings.path("artifacts_dir")
     require(runtime != artifacts and runtime not in artifacts.parents and artifacts not in runtime.parents,
@@ -398,6 +430,10 @@ def validate(config: dict) -> None:
             number(schedule["after_seconds"], 0, 31536000, "after_seconds")
         number(schedule.get("lead_seconds"), 0, 3600, "lead_seconds")
         number(task.get("timeout_seconds"), 1, 86400, "timeout_seconds")
+        opening = object_at(task.get("opening_refresh", {}), "opening_refresh")
+        require(type(opening.get("max_extra", 0)) is int, "opening_refresh.max_extra must be integer")
+        number(opening.get("max_extra", 0), 0, 30, "opening_refresh.max_extra")
+        number(opening.get("interval_seconds", .5), .3, 3, "opening_refresh.interval_seconds")
         refresh = object_at(task.get("refresh"), "refresh")
         require(type(refresh.get("enabled")) is bool, "refresh.enabled must be explicit boolean")
         if refresh["enabled"]:
@@ -417,6 +453,9 @@ def validate(config: dict) -> None:
         require(isinstance(rules, list), "fields must be an array")
         for rule in rules:
             object_at(rule, "field rule")
+            if "key" in rule:
+                require(isinstance(rule["key"], str) and bool(rule["key"].strip()), "Invalid field key")
+            require(type(rule.get("fallback", False)) is bool, "fallback must be boolean")
             require(isinstance(rule.get("label"), str) and bool(rule["label"]), "field.label is required")
             require(type(rule.get("required")) is bool, "field.required must be explicit boolean")
             require(rule.get("kind") in ("auto", "text", "single", "multi", "signature", "location", "file"), "Unsupported configured kind")
@@ -444,10 +483,13 @@ def validate(config: dict) -> None:
                 for flag in ("nfkc", "casefold", "whitespace", "punctuation"):
                     require(type(normal.get(flag)) is bool, f"normalization.{flag} must be explicit boolean")
             if "random" in strategies:
-                require(rule["kind"] in ("auto", "single", "multi"), "Random only supports single/multi choice")
+                require(rule["kind"] in ("auto", "single", "multi", "text"), "Unsupported random kind")
                 random = object_at(rule.get("random"), "field.random")
-                require(isinstance(random.get("choices"), list) and bool(random["choices"]) and all(isinstance(s,str) and bool(s) for s in random["choices"]), "Explicit random candidate labels required")
-                number(random.get("count"), 1, len(set(random["choices"])), "random.count")
-                require(type(random["count"]) is int and (rule["kind"] != "single" or random["count"] == 1), "Invalid random count")
+                pool = random.get("choices")
+                if "choices" in random or rule["kind"] not in ("single", "multi"):
+                    require(isinstance(pool, list) and bool(pool) and all(isinstance(s,str) and s.strip() for s in pool), "Random candidate strings required")
+                count = random.setdefault("count", 1)
+                require(type(count) is int and count >= 1 and (rule["kind"] == "multi" or count == 1)
+                        and (not pool or count <= len(set(pool))), "Invalid random count")
             if rule["kind"] in ("signature", "location", "file"):
                 require(not any(s in strategies for s in ("random", "fuzzy")), "Special fields require manual handling")

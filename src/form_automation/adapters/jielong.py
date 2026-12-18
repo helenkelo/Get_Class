@@ -2,7 +2,7 @@ import time
 from urllib.parse import urlsplit
 from .base import DOMAdapter
 from ..contracts import PageState
-from ..safety import SafetyError
+from ..safety import REPEAT_TESTS, SafetyError
 from ..special_fields import FORM_TEST_GLYPHS, draw_test_line
 
 
@@ -29,6 +29,21 @@ class JielongAdapter(DOMAdapter):
         "test_handwriting_fast": True,
     }
 
+    def start_session(self, restored, timeout, control):
+        self.browser.open("https://i.jielong.com/login?redirectTo")
+        if restored:
+            # The login URL displays a QR even with saved cookies. Check the
+            # actual protected form before accepting this session.
+            return
+        print("请在当前接龙标签页扫码，登录后将在同一标签页打开原链接", flush=True)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            parts = urlsplit(self.browser.url)
+            if parts.hostname in ("i.jielong.com", "jielong.com") and parts.path == "/":
+                return
+            control.wait(.2)
+        raise SafetyError("接龙扫码登录超时")
+
     def state(self):
         alert = self.page_alert_state()
         if alert is not None:
@@ -42,84 +57,97 @@ class JielongAdapter(DOMAdapter):
             );
         """, self.profile["field_selector"]))
 
+    def entry_labels(self):
+        if REPEAT_TESTS.get("jielong") and self.profile.get("direct_authorization_url") == REPEAT_TESTS["jielong"]:
+            return ["我要接龙", "继续填写"]
+        return ["我要接龙"]
+
     def session_ready(self):
         if self.page_alert_state() is not None:
             return False
         return bool(self.browser.js("""
         return [...document.querySelectorAll('button,[role=button],a')].some(e =>
             e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
-            && (e.innerText || '').replace(/\\s/g, '') === '我要接龙'
+            && arguments[0].includes((e.innerText || '').replace(/\\s/g, ''))
         );
-        """) or self._form_visible())
+        """, self.entry_labels()) or self._form_visible())
 
     def enter_if_needed(self):
         if self._form_visible():
             return False
-        matches = [
-            element for element in self.browser.tab.eles("css:button,[role=button],a", timeout=.2)
-            if element.states.is_displayed
-            and "".join((element.text or "").split()) == "我要接龙"
-        ]
+        matches = self.browser.tab.run_js(r"""
+            return [...document.querySelectorAll('button,[role=button],a')].filter(e =>
+                e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
+                && arguments[0].labels.includes((e.innerText || '').replace(/\s/g, ''))
+            );
+        """, {"labels": self.entry_labels()})
         if not matches:
             return False
         if len(matches) != 1:
             raise SafetyError("Jielong fill entry is not unique")
-        if not matches[0].click(by_js=True, timeout=2):
-            raise SafetyError("Jielong fill entry could not be opened")
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
-            if self._form_visible():
-                return True
-            time.sleep(.1)
-        # Some SPA handlers ignore synthetic clicks. Fall back once to a
-        # native pointer click only after the non-scrolling attempt failed.
+        if getattr(self, "_entry_clicked", False):
+            raise SafetyError("本次任务已点击接龙填写入口，保留现场供人工检查")
+        self._entry_clicked = True
         if not matches[0].click(by_js=False, timeout=2):
             raise SafetyError("Jielong fill entry could not be opened")
         deadline = time.monotonic() + 6.5
         while time.monotonic() < deadline:
             if self._form_visible():
                 return True
-            time.sleep(.15)
+            if self.page_alert_state() is not None:
+                return False
+            time.sleep(.05)
         raise SafetyError("Jielong fill page did not appear after opening the normal entry")
+
+    def _submit_dialog(self):
+        dialog = self.element_if_unique(self.browser.tab, _DIALOG)
+        if not dialog:
+            raise SafetyError("Expected one visible Jielong form dialog before submit")
+        return dialog
+
+    def _consent_control(self, dialog):
+        consent = dialog.run_js(r"""
+            const matches = [...this.querySelectorAll('input[type=checkbox],[role=checkbox]')].filter(e => {
+                if (e.getAttribute('role') === 'checkbox' && e.querySelector('input[type=checkbox]')) return false;
+                const label = e.closest('label');
+                const area = label?.parentElement || e.parentElement;
+                const text = (area?.innerText || '').replace(/\s/g, '');
+                const nativeInputs = area?.querySelectorAll('input[type=checkbox]').length;
+                const ariaControls = area?.querySelectorAll('[role=checkbox]').length;
+                return !!(label || e.hasAttribute('role')) &&
+                    (label || e).getClientRects().length &&
+                    nativeInputs <= 1 && ariaControls <= 1 &&
+                    text.includes('填答者协议') && text.includes('隐私协议');
+            });
+            return matches.length === 1 ? matches[0] : null;
+        """)
+        if not consent:
+            raise SafetyError("未找到唯一的接龙填答者协议及隐私协议复选框")
+        return consent
+
+    @staticmethod
+    def _consent_checked(consent):
+        return consent.run_js(
+            "return this.matches('input[type=checkbox]') ? this.checked : this.getAttribute('aria-checked')==='true';"
+        )
+
+    def prepare_submit(self):
+        self.close_dropdowns()
+        consent = self._consent_control(self._submit_dialog())
+        if not self._consent_checked(consent):
+            if not consent.run_js("if (!this.isConnected || this.closest('[inert],[aria-disabled=true]') || this.disabled) return false; this.click(); return true;"):
+                raise SafetyError("接龙协议复选框不可用")
+            deadline = time.monotonic() + 2
+            while not self._consent_checked(consent) and time.monotonic() < deadline:
+                time.sleep(.05)
+            if not self._consent_checked(consent):
+                raise SafetyError("接龙协议勾选未通过回读")
 
     def submit(self):
         tab = self.browser.tab
-        self.close_dropdowns()
-        dialog = self.element_if_unique(tab, _DIALOG)
-        if not dialog:
-            raise SafetyError("Expected one visible Jielong form dialog before submit")
-        consent = self.element_if_unique(dialog, "label.consent-checkbox")
-        if not consent:
-            for item in dialog.eles("css:label,.ant-checkbox-wrapper,[role=checkbox]", timeout=.3):
-                if not item.states.is_displayed:
-                    continue
-                text = item.run_js(
-                    "return ((this.innerText || '') + ' ' + (this.parentElement?.innerText || '')).replace(/\\s+/g,'');"
-                ) or ""
-                if "填答者协议" in text and "隐私协议" in text:
-                    consent = item
-                    break
-        if not consent:
-            raise SafetyError("Jielong consent checkbox was not found")
-        if not consent.run_js("""
-            const text = (this.parentElement?.innerText || this.innerText || '').replace(/\\s+/g, '');
-            return text.includes('《填答者协议》') && text.includes('《隐私协议》');
-        """):
-            raise SafetyError("Jielong consent control could not be verified")
-        checked = consent.run_js(
-            "const i=this.querySelector('input[type=checkbox]'); return i ? i.checked : this.getAttribute('aria-checked')==='true';"
-        )
-        if not checked:
-            if not consent.click(by_js=False, timeout=2):
-                raise SafetyError("Jielong consent checkbox could not be clicked")
-            deadline = time.monotonic() + 2
-            while not checked and time.monotonic() < deadline:
-                time.sleep(.1)
-                checked = consent.run_js(
-                    "const i=this.querySelector('input[type=checkbox]'); return i ? i.checked : this.getAttribute('aria-checked')==='true';"
-                )
-            if not checked:
-                raise SafetyError("Jielong consent checkbox did not become checked")
+        dialog = self._submit_dialog()
+        if not self._consent_checked(self._consent_control(dialog)):
+            raise SafetyError("接龙协议勾选状态已变化")
         button = self.element_if_unique(dialog, self.profile["submit_selector"])
         if not button or "".join(button.text.split()) != "提交":
             raise SafetyError("Jielong submit button is missing or ambiguous")
@@ -128,7 +156,7 @@ class JielongAdapter(DOMAdapter):
             time.sleep(.1)
         if not button.states.is_enabled:
             raise SafetyError("Jielong submit button is disabled after required fields")
-        if not button.click(by_js=False, timeout=2):
+        if not self.click_submit(button, by_js=False, timeout=2):
             raise SafetyError("Jielong submit button could not be clicked")
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
@@ -163,13 +191,17 @@ class JielongAdapter(DOMAdapter):
             return
 
     def outcome(self):
-        path = urlsplit(self.browser.url).path
-        if path.rstrip("/").endswith("/submit-success"):
+        current = urlsplit(self.browser.url)
+        if current.scheme != "https" or current.hostname not in {"jielong.com", "i.jielong.com"}:
+            return "unknown"
+        if current.path.rstrip("/") == "/submit-success":
+            self.receipt_marker = "接龙提交成功页"
             return "success"
         if self.browser.js("""
             return [...document.querySelectorAll('[role=alert],[role=status],.ant-message-notice-content,.ant-result-title')]
                 .some(e => e.getClientRects().length && (e.innerText || '').replace(/\\s/g,'').includes('提交成功'));
         """):
+            self.receipt_marker = "接龙页面提交成功提示"
             return "success"
         return super().outcome()
 

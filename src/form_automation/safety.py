@@ -1,5 +1,6 @@
 """The fixed test scope cannot be expanded by ordinary task configuration."""
 from hashlib import sha256
+from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 
 import json
@@ -10,6 +11,52 @@ import tempfile
 SCOPE_PATH = Path(__file__).with_name("test_scope.json")
 _SCOPE = json.loads(SCOPE_PATH.read_text(encoding="utf-8"))
 SUBMIT, INSPECT, LANDINGS = (_SCOPE[key] for key in ("SUBMIT", "INSPECT", "LANDINGS"))
+REPEAT_TESTS = _SCOPE["REPEAT_TESTS"]
+
+
+def repeat_test(task):
+    return task["url"] == REPEAT_TESTS.get(task["platform"])
+
+
+def explicit_repeat(task):
+    return (task.get("_repeat_once") is True and task.get("allow_repeat") is True
+            and task.get("mode") == "submit")
+
+
+def synthetic_test(task):
+    if repeat_test(task):
+        return True
+    special = _SCOPE.get("SYNTHETIC_TESTS", {}).get(task["url"])
+    if special:
+        return task["platform"] == special["platform"] and task["account"] == special["account"]
+    grant = _SCOPE.get("TIMED_TESTS", {}).get(task["url"])
+    if not grant or task["platform"] != grant["platform"] or task["account"] != grant["account"]:
+        return False
+    if explicit_repeat(task):
+        return True
+    from .scheduling import parse_absolute
+    schedule = task["schedule"]
+    return ("at" in schedule and not task["allow_repeat"] and
+            parse_absolute(schedule["at"], schedule["timezone"]) == parse_absolute(grant["at"], "Asia/Shanghai"))
+
+
+def validate_form_url(platform, url):
+    import re
+    parts = urlsplit(validate_direct_url(url))
+    paths = {
+        "wjx": ({"www.wjx.top", "v.wjx.cn", "www.wjx.cn"}, r"/(?:vm|vj|jq)/[\w-]+\.aspx"),
+        "tencent": ({"docs.qq.com"}, r"/form/page/[A-Za-z0-9_-]+/?"),
+        "wps": ({"f.wps.cn"}, r"/(?:g|ksform/w/(?:seq|write))/[A-Za-z0-9]+/?"),
+        "jielong": ({"jielong.com", "i.jielong.com"}, r"/(?:s|c|fb)/[A-Za-z0-9_+=%-]+/?"),
+    }
+    hosts, pattern = paths[platform]
+    if (parts.hostname not in hosts or not re.fullmatch(pattern, parts.path)
+            or "profile-template" in url or any(c.isspace() for c in url)):
+        raise SafetyError("请提供对应平台完整的 HTTPS 表单链接，去掉分享文案")
+
+
+READ_ONLY_ROUTES = frozenset(_SCOPE.get("READ_ONLY_ROUTES", []))
+ONE_TIME_SCHEDULED_SUBMISSIONS = _SCOPE.get("ONE_TIME_SCHEDULED_SUBMISSIONS", {})
 
 
 
@@ -37,9 +84,16 @@ def dynamic_landing_allowed(original: str, actual: str) -> bool:
         source = left.hostname.lower()
         target = right.hostname.lower()
         if source == target:
-            return True
-        if source == "jielong.com" or source.endswith(".jielong.com"):
-            return target == "jielong.com" or target.endswith(".jielong.com")
+            if source == "docs.qq.com" or source.endswith((".wjx.cn", ".wjx.top")):
+                return left.path.rstrip("/") == right.path.rstrip("/")
+            if source == "f.wps.cn":
+                return left.path.rstrip("/").split("/")[-1] == right.path.rstrip("/").split("/")[-1]
+            return left.path.rstrip("/") == right.path.rstrip("/")
+        if source == "jielong.com" and target == "i.jielong.com":
+            import re
+            return bool(re.fullmatch(r"/(?:fb|c)/[A-Za-z0-9]+/?", right.path))
+        if original in REPEAT_TESTS.values():
+            return actual in LANDINGS.get(original, [])
         return False
     except (SafetyError, AttributeError):
         return False
@@ -57,6 +111,8 @@ def canonical(url: str) -> str:
 
 def classification(platform: str, url: str) -> str:
     link = canonical(url)
+    if repeat_test({"platform": platform, "url": url}):
+        return "submit_test"
     if platform in SUBMIT and link == canonical(SUBMIT[platform]):
         return "submit_test"
     if platform in INSPECT and link == canonical(INSPECT[platform]):
@@ -115,11 +171,56 @@ def register_inspect(platform: str, url: str, landings=(), replace: bool = False
     return {"registered": platform, "url": link, "landings": approved_landings, "scope": str(path)}
 
 
+def route_without_query(url: str) -> str:
+    parts = urlsplit(url)
+    return f"https://{parts.hostname}{parts.path.rstrip('/')}"
+
+
 def authorize(task: dict, account: dict, actual: str | None = None, submit: bool = False) -> None:
+    if submit:
+        timed = _SCOPE.get("TIMED_TESTS", {}).get(task["url"])
+        if timed and not synthetic_test(task):
+            raise SafetyError("定时测试请核对原账号，另选时间请对单个任务使用 --allow-repeat-once")
+        if timed and not explicit_repeat(task) and datetime.now().date() != datetime.fromisoformat(timed["at"]).date():
+            raise SafetyError("原定日期已过，重新预约请使用 --allow-repeat-once")
+        if task.get("repeat_authorized_after_unknown") or task.get("submit_attempts", 1) != 1:
+            raise SafetyError("结果不明须先核实，禁止自动重提")
+        if task.get("allow_repeat") and not (explicit_repeat(task) or repeat_test(task)):
+            raise SafetyError("请使用 schedule --allow-repeat-once 显式授权单个任务")
+        if direct_authorized(task):
+            validate_form_url(task["platform"], task["url"])
+    if submit or task["mode"] != "inspect":
+        if any(route_without_query(task["url"]) == route_without_query(link) for link in INSPECT.values()):
+            raise SafetyError("已登记的只读地址禁止填写与提交")
+        for url in (task["url"], actual):
+            if url is None:
+                continue
+            route = route_without_query(url)
+            if route in READ_ONLY_ROUTES:
+                from .scheduling import parse_absolute
+                permission = ONE_TIME_SCHEDULED_SUBMISSIONS.get(route)
+                schedule = task["schedule"]
+                if not (
+                    permission and task["url"] == permission["url"] and url == permission["url"]
+                    and task["platform"] == "wjx" and task["mode"] == "submit"
+                    and direct_authorized(task) and "at" in schedule
+                    and not task.get("allow_repeat") and not task.get("repeat_authorized_after_unknown")
+                    and task.get("submit_attempts", 1) == 1
+                    and os.environ.get("WJX_CONSENT_URL") == permission["url"]
+                ):
+                    raise SafetyError("该问卷仅允许只读检查或本次授权的预约提交")
+                allowed_at = datetime.fromisoformat(permission["at"])
+                if (
+                    parse_absolute(schedule["at"], schedule["timezone"]) != allowed_at
+                    or datetime.now(allowed_at.tzinfo).date() != allowed_at.date()
+                ):
+                    raise SafetyError("该问卷的一次提交授权仅适用指定日期和时间")
     if direct_authorized(task):
         validate_direct_url(task["url"])
         if not account.get("authorized") or not task.get("automation_authorized"):
             raise SafetyError("Explicit account and automation authorization are required")
+        if actual and task.get("_landing") and actual != task["_landing"]:
+            raise SafetyError("接龙填写地址发生变化")
         if actual is not None and not dynamic_landing_allowed(task["url"], actual):
             raise SafetyError("Actual URL left the direct task's exact platform domain")
         return
@@ -134,4 +235,11 @@ def authorize(task: dict, account: dict, actual: str | None = None, submit: bool
 
 def receipt_key(task: dict) -> str:
     url = validate_direct_url(task["url"]) if direct_authorized(task) else canonical(task["url"])
+    route = route_without_query(url)
+    if route in ONE_TIME_SCHEDULED_SUBMISSIONS:
+        return sha256(route.encode()).hexdigest()
+    if direct_authorized(task):
+        if task["platform"] == "wps":
+            route = "https://f.wps.cn/g/" + route.split("/")[-1] + "/"
+        url = route
     return sha256(f"{task['account']}|{url}".encode()).hexdigest()

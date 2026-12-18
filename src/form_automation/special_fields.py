@@ -74,6 +74,7 @@ def play_handwriting(actions, canvas, result: HandwritingResult, check=lambda: N
 
 # Original test glyph centerlines in a 100x100 box, y increasing downward.
 _TEST_GLYPHS = {
+    "丶": (((47, 46), (51, 52), (54, 56)),),
     "\u5c71": (
         ((50, 12), (49, 35), (48, 62), (48, 83)),
         ((20, 40), (19, 63), (18, 87), (46, 84), (77, 82)),
@@ -125,6 +126,7 @@ _TEST_GLYPHS = {
 
 
 _CURSIVE_GLYPHS = {
+    "丶": (((48, 45), (53, 50), (55, 55)),),
     "\u5c71": (
         ((56, 13), (53, 33), (48, 60), (45, 83)),
         ((27, 38), (23, 56), (18, 78), (20, 85), (44, 82), (70, 77), (77, 72), (82, 51), (86, 36)),

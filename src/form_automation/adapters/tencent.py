@@ -1,3 +1,4 @@
+from pathlib import Path
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,6 +20,13 @@ class TencentAdapter(DOMAdapter):
         "submit_selector": "button[type=button]:not([class])",
     }
 
+    def state(self):
+        if urlsplit(self.browser.url).fragment in ("/fill-detail", "/submit-result"):
+            if self.outcome() == "success":
+                from ..contracts import PageState
+                return PageState.CLOSED
+        return super().state()
+
     def login_returned(self, original):
         actual, expected = urlsplit(self.browser.url), urlsplit(original)
         return (actual.scheme, actual.netloc, actual.path, actual.fragment) == (
@@ -37,7 +45,11 @@ class TencentAdapter(DOMAdapter):
         const option=document.getElementById(control?.getAttribute('aria-owns'))?.querySelector('[role=option]');
         return !!(option?.getClientRects().length&&getComputedStyle(option).visibility==='visible');
         """, field.selector):
-            self.browser.js("document.activeElement?.blur();")
+            self.browser.js("""
+                document.activeElement?.blur();
+                document.querySelector(arguments[0])?.scrollIntoView({block:'center',behavior:'instant'});
+            """, field.selector)
+            time.sleep(.12)
             self.browser.pointer_click(f"{field.selector} .dui-select-text-container")
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
@@ -67,12 +79,37 @@ class TencentAdapter(DOMAdapter):
     def prepare_fields(self):
         form = self.fields()
         for field in form.fields:
-            if field.editable and self._is_dropdown(field):
+            if field.required is not False and field.editable and self._is_dropdown(field):
                 field.choices = self._choices(field)
                 self.browser.click('.question-title')
+                # Wait for the dropdown exit animation before trying to open it again.
+                time.sleep(.3)
         return form
 
     def fill(self, decision):
+        if decision.field.kind == "text" and self.browser.js(
+            "return document.querySelector(arguments[0])?.matches('textarea,input[type=text]');",
+            decision.field.selector,
+        ):
+            control = self.browser.tab.ele("css:" + decision.field.selector)
+            control.run_js("this.scrollIntoView({block:'center',behavior:'instant'});this.focus({preventScroll:true});")
+            end = time.monotonic() + .35
+            while not control.run_js("return document.activeElement === this") and time.monotonic() < end:
+                time.sleep(.02)
+            if not control.run_js("return document.activeElement === this"):
+                raise SafetyError("腾讯文本框焦点已变化")
+            if control.run_js("return !!this.value"):
+                control.run_js("this.select()")
+            self.browser.tab.actions.type(str(decision.value), interval=.018)
+            time.sleep(.06)
+            if control.run_js("return document.activeElement === this"):
+                # Send a real Escape key before blur so suggestion lists can dismiss normally.
+                self.browser.tab.actions.key_down("ESCAPE").key_up("ESCAPE")
+            control.run_js("this.blur()")
+            time.sleep(.06)
+            if not control.run_js("return this.value === arguments[0]", str(decision.value)):
+                raise SafetyError("腾讯文本框回读失败")
+            return
         if self._is_aria_radio(decision.field):
             matches = [c for c in decision.field.choices if c.label in decision.value]
             if len(matches) != 1:
@@ -123,44 +160,55 @@ class TencentAdapter(DOMAdapter):
                 standard.append(decision)
         return issues + super().verify(standard)
 
-    def _confirm_submit(self):
-        candidates = self.browser.js("""
-        return [...document.querySelectorAll('button')]
-          .map((button, index) => ({button, index, text:(button.innerText || '').replace(/\\s/g, '')}))
-          .filter(item => {
-            const box = item.button.getBoundingClientRect();
-            if (!box.width || !box.height || item.button.disabled) return false;
-            if (!['确认','确定','确认提交','确定提交'].includes(item.text)) return false;
-            let node = item.button;
-            for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
-              if (/确认提交你的结果吗|确定提交你的结果吗/.test(node.innerText || '')) return true;
-            }
-            return false;
-          })
-          .map(item => item.index);
-        """) or []
-        if len(candidates) != 1:
-            return False
-        button = self.browser.tab.eles("css:button", timeout=.2)[candidates[0]]
-        if not button.states.is_displayed or not button.states.is_enabled:
-            raise SafetyError("Tencent submit confirmation changed before it could be clicked")
-        if not button.click(by_js=False, timeout=2):
-            raise SafetyError("Tencent submit confirmation could not be clicked")
-        return True
+    def settle_before_verify(self):
+        # Let the last input commit on blur before checking the final form.
+        self.browser.js("document.activeElement?.blur();")
+        time.sleep(.8)
+
+    def _submit_step(self, phase):
+        result = self.browser.js(self._submit_script, phase, self.profile["submit_selector"],
+                                 self._submit_url, self._confirmed_prompts)
+        if not result or result.get("status") == "blocked":
+            raise SafetyError((result or {}).get("reason", "腾讯提交页面状态无法核实"))
+        return result
+
+    def prepare_submit(self):
+        self._submit_script = Path(__file__).with_name("tencent_submit.js").read_text(encoding="utf-8")
+        self._submit_url = self.browser.url
+        self._confirmed_prompts = []
+        self._submit_step("prepare")
 
     def submit(self):
-        super().submit()
-        deadline = time.monotonic() + 4
-        while time.monotonic() < deadline:
-            if self._confirm_submit() or self.outcome() != "unknown":
-                return
-            time.sleep(.1)
+        def dispatch():
+            result = self._submit_step("submit")
+            self.submit_covered = result["covered"]
+            return result["status"] == "clicked"
+
+        if not self.dispatch_submit(dispatch):
+            raise SafetyError("腾讯提交按钮点击未能确认")
+
+    def poll_confirmation(self):
+        if urlsplit(self.browser.url).fragment in ("/fill-detail", "/submit-result"):
+            return None
+        result = self._submit_step("confirm")
+        if result["status"] == "confirmed":
+            self._confirmed_prompts.append(result["key"])
+            return len(self._confirmed_prompts)
+        return None
 
     def outcome(self):
+        if urlsplit(self.browser.url).hostname != "docs.qq.com":
+            return "unknown"
+        if self.browser.js(r"""
+            return (window.__formNotices||[]).some(t=>/^(?:提交成功[！!]?|你已提交\s*\d+\s*份)$/.test(t));
+        """):
+            self.receipt_marker = "腾讯页面明确提交成功提示"
+            return "success"
         fragment = urlsplit(self.browser.url).fragment
         body = self.browser.js("return document.body?.innerText || '';") or ""
         if fragment in ("/fill-detail", "/submit-result") and (
                 "你已提交" in body or "已提交" in body):
+            self.receipt_marker = "腾讯结果页已提交记录"
             return "success"
         return super().outcome()
 
@@ -168,12 +216,11 @@ class TencentAdapter(DOMAdapter):
         form = super().fields()
         fields = []
         for field in form.fields:
-            auxiliary_other = self.browser.js("""
+            if not field.editable and field.kind == "text" and self.browser.js("""
             return !!document.querySelector(arguments[0])?.closest(
               '.form-choice-option-other, .form-choice-option.is-other'
             );
-            """, field.selector)
-            if not field.editable and field.kind == "text" and auxiliary_other:
+            """, field.selector):
                 continue
             fields.append(field)
             if self._is_dropdown(field):

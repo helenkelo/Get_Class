@@ -39,8 +39,9 @@ def parse_absolute(value: str, zone: str) -> datetime:
 
 
 def normalize_absolute(value: str, zone: str) -> str:
-    """Return the configured local time in the CLI's minute-resolution format."""
-    return parse_absolute(value, zone).astimezone(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M")
+    local = parse_absolute(value, zone).astimezone(ZoneInfo(zone))
+    precision = "auto" if local.second or local.microsecond else "minutes"
+    return local.replace(tzinfo=None).isoformat(sep=" ", timespec=precision)
 
 
 def due_time(schedule: dict, started: datetime) -> datetime:

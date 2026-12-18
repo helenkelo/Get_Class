@@ -12,3 +12,6 @@ config/*.json
 *.log
 .env
 tests/records/
+.env.*
+*.sqlite3-*
+*.db-*

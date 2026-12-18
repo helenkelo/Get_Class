@@ -45,5 +45,12 @@ class Reporter:
             # Console only: original URL is a fixed approved test link, never credentials.
             print(f"缺少必填项 | 字段: {redact(details.get('field',''))} | 题型: {details.get('kind','')} | 链接: {self.task['url']} | 账号: {self.task['account']} | 匹配: {details.get('match','')} | 建议: {details.get('action','')}", flush=True)
 
+    def save_review(self, rows):
+        from .sessions import _dpapi
+        target = self.directory / "review.dpapi"
+        temporary = target.with_suffix(".new")
+        temporary.write_bytes(_dpapi(json.dumps(rows, ensure_ascii=False).encode(), True))
+        temporary.replace(target)
+
     def result(self, result: dict):
         (self.directory / "result.json").write_text(json.dumps(redact(result), ensure_ascii=False, indent=2), encoding="utf-8")

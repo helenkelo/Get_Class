@@ -88,4 +88,4 @@ def _run_test(settings, task, account, platform, runtime, attach_port):
         raise SafetyError(f'Signature test stopped ({type(exc).__name__}); no form submitted') from exc
     finally:
         if attach_port is None:
-            browser.close()
+            browser.handoff()

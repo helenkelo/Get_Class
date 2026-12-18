@@ -1,27 +1,108 @@
 {
   "version": 1,
-  "account": {"alias": "main", "session": "dpapi_cookies"},
-  "platforms": ["jielong", "wps", "tencent"],
-  "optional_fill": true,
-  "wps_draft_mode": "continue",
-  "test_signature": "一",
-  "personal": {
-    "姓名": "测试用户",
-    "班级": "测试班级",
-    "学号": "S00000000",
-    "学院": ["计算机学院"],
-    "联系电话": "00000000000",
-    "备注": "无"
+  "test_signature": {
+    "mode": "glyphs",
+    "text": "一",
+    "style": "regular"
   },
+  "platforms": [
+    "tencent",
+    "wps",
+    "jielong",
+    "wjx"
+  ],
+  "personal": {
+    "姓名": "",
+    "学号": "",
+    "联系电话": "",
+    "学院": "",
+    "导师": "",
+    "导师电话": "",
+    "班级": "",
+    "家长": "",
+    "家长电话": "",
+    "身份证": ""
+  },
+  "optional_fill": false,
   "rules": [
-    {"match": ["姓名", "名字", "请填写姓名"], "from": "姓名", "required": true},
-    {"match": ["班级", "班级/部门"], "from": "班级"},
-    {"match": ["学号", "学生编号", "学号/员工工号"], "from": "学号"},
-    {"match": ["学院", "院系", "所属学院"], "from": "学院", "random_when_missing": true},
-    {"match": ["联系电话", "手机号", "电话"], "from": "联系电话"},
-    {"match": ["性别"], "random_when_missing": true, "fill_optional": true},
-    {"match": ["意向", "意向部门", "选择方向"], "random_when_missing": true, "fill_optional": true},
-    {"match": ["备注"], "from": "备注", "required": true},
-    {"match": ["签名"], "kind": "signature", "fill_optional": false}
-  ]
+    {
+      "match": [
+        "姓名",
+        "名字",
+        "本人姓名",
+        "参加者姓名",
+        "报名人姓名"
+      ],
+      "from": "姓名"
+    },
+    {
+      "match": [
+        "联系电话",
+        "手机号",
+        "手机号码",
+        "电话",
+        "本人手机号",
+        "本人联系电话",
+        "联系手机"
+      ],
+      "from": "联系电话"
+    },
+    {
+      "match": "导师",
+      "from": "导师"
+    },
+    {
+      "match": "导师电话",
+      "from": "导师电话"
+    },
+    {
+      "match": "学院",
+      "from": "学院"
+    },
+    {
+      "match": "班级",
+      "from": "班级"
+    },
+    {
+      "match": [
+        "家长",
+        "家长姓名"
+      ],
+      "from": "家长"
+    },
+    {
+      "match": [
+        "家长电话",
+        "家长联系电话",
+        "家长手机号码",
+        "监护人电话",
+        "监护人联系电话"
+      ],
+      "from": "家长电话"
+    },
+    {
+      "match": "学号",
+      "from": "学号"
+    },
+    {
+      "match": "身份证",
+      "from": "身份证"
+    },
+    {
+      "match": "测试",
+      "kind": "file"
+    }
+  ],
+  "random_by_kind": {
+    "single": {},
+    "multi": {
+      "count": 2
+    },
+    "text": {
+      "choices": [
+        "同意",
+        "其他"
+      ]
+    }
+  }
 }

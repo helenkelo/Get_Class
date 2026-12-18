@@ -15,7 +15,7 @@ from .safety import (
     direct_authorized,
     dynamic_landing_allowed,
     landing_allowed,
-    receipt_key,
+    receipt_key, synthetic_test, explicit_repeat,
 )
 from .sessions import AccountLease, AccountBusy, CookieVault
 from .state import StateStore
@@ -58,14 +58,90 @@ def _observe_state(adapter):
         return PageState.UNKNOWN
 
 
+def _refresh_at_due(adapter, browser, task, account, started, reporter, store, control, run_id, timing):
+    due = due_time(task["schedule"], datetime.fromisoformat(started))
+    store.set(run_id, task["id"], "waiting_schedule")
+    if hasattr(adapter, "reopen_at_due") and (due - datetime.now(timezone.utc)).total_seconds() > 8:
+        browser.prepare_tab()
+    while (remaining := (due - datetime.now(timezone.utc)).total_seconds()) > 0:
+        control.wait(min(1, remaining))
+    adapter.profile["availability"] = "open"
+    not_open = (PageState.NOT_STARTED_HIDDEN, PageState.NOT_STARTED_VISIBLE)
+    wjx = task["platform"] == "wjx"
+    policy = task.get("opening_refresh", {})
+    limit = policy.get("max_extra", 25)
+    interval = policy.get("interval_seconds", .5)
+
+    def wait_for_page():
+        deadline = time.monotonic() + 10
+        entered = False
+        while True:
+            control.check()
+            authorize(task, account, browser.url)
+            state = _observe_state(adapter)
+            if state != PageState.UNKNOWN or time.monotonic() >= deadline:
+                return state
+            if not entered and getattr(adapter, "session_ready", lambda: False)():
+                entered = True
+                if adapter.enter_if_needed():
+                    reporter.event("fill_entry_opened", phase="waiting_open")
+                continue
+            control.wait(.05)
+
+    for count in range(1, limit + 2):
+        control.check()
+        actual = browser.url
+        authorize(task, account, actual)
+        if wjx and actual != task["url"]:
+            raise SafetyError("问卷星刷新前原地址发生变化")
+        if task["mode"] == "submit" and (reason := _submission_block_reason(store, task)):
+            raise SafetyError(reason)
+        if task["platform"] == "jielong":
+            task["_landing"] = actual
+        reporter.event("refresh_started", phase="at_due" if count == 1 else "waiting_open",
+                       count=count, due_at=due.isoformat())
+        timing.mark("refresh_started")
+        if count == 1 and hasattr(adapter, "reopen_at_due"):
+            adapter.reopen_at_due(task["url"])
+        elif task["platform"] == "tencent" and "blankpage" in actual:
+            adapter.open(task["url"])
+        else:
+            browser.refresh(ignore_cache=wjx)
+        state = wait_for_page()
+        reporter.event("refreshed", phase="at_due" if count == 1 else "waiting_open",
+                       count=count, page_state=state)
+        if state == PageState.OPEN:
+            timing.mark("form_open")
+            return state
+        if state not in not_open or count > limit:
+            raise SafetyError(f"已刷新 {count} 次，页面不可填写，保留现场：{state}")
+        control.wait(min(3, interval * 2 ** ((count - 1) // 2)))
+        # Do not reload if the form opened, a challenge appeared, or the URL changed.
+        state = wait_for_page()
+        if state == PageState.OPEN:
+            timing.mark("form_open")
+            return state
+        if state not in not_open:
+            raise SafetyError(f"刷新前页面状态变化，保留现场：{state}")
+
+
 def _submission_block_reason(store: StateStore, task: dict) -> str | None:
-    prior = store.submission_status(receipt_key(task))
+    if explicit_repeat(task):
+        return None
+    from hashlib import sha256
+    key = receipt_key(task)
+    legacy = sha256(f"{task['account']}|{task['url']}".encode()).hexdigest()
+    if legacy != key:
+        old_status = store.submission_status(legacy)
+        if old_status not in (None, "rejected") and not (old_status == "success" and task["allow_repeat"]):
+            raise SafetyError("原始链接已有历史提交记录，请先核实")
+    prior = store.submission_status(key)
     if not prior:
         return None
     if prior == "success" and not task["allow_repeat"]:
-        return "Prior submission already succeeded; enable allow_repeat only with explicit authorization"
-    if prior not in ("success", "rejected") and not task.get("repeat_authorized_after_unknown", False):
-        return "Prior submission exists or outcome is uncertain; manual reconciliation required"
+        return "已成功提交，如需再次提交请对单个任务使用 schedule --allow-repeat-once"
+    if prior not in ("success", "rejected"):
+        return "历史提交结果未确认，请先核实平台记录并使用 reconcile 对账"
     return None
 
 
@@ -108,6 +184,8 @@ def execute_task(settings, task: dict, run_id: str, started: str, browser_factor
             if saved:
                 browser.restore_cookies(saved)
                 reporter.event("session_restored")
+        if task.get("scheduled_run") and task["platform"] == "jielong":
+            adapter.start_session(bool(persisted and saved), task["login_timeout_seconds"], control)
         for attempt in range(task["retry"]["preparation_attempts"]):
             try:
                 control.check()
@@ -130,12 +208,22 @@ def execute_task(settings, task: dict, run_id: str, started: str, browser_factor
         ready_end = time.monotonic() + settings.data["browser"].get("ready_timeout_seconds", 10)
         session_probe = getattr(adapter, "session_ready", None)
         enter = getattr(adapter, "enter_if_needed", None)
+        defer_entry = task["platform"] == "jielong" and task.get("scheduled_run") and "at" in task["schedule"]
+        deferred_entry_ready = False
         if callable(session_probe) and callable(enter):
             while time.monotonic() < ready_end:
+                if page_state in (PageState.NOT_STARTED_HIDDEN, PageState.NOT_STARTED_VISIBLE, PageState.CLOSED):
+                    break
                 if session_probe():
                     authorize(task, account, browser.url)
-                    enter()
-                    page_state = _observe_state(adapter)
+                    if task.get("scheduled_run") and task["platform"] == "jielong":
+                        task["_landing"] = browser.url
+                    if defer_entry:
+                        deferred_entry_ready = True
+                    else:
+                        if enter():
+                            reporter.event("fill_entry_opened", phase="initial")
+                        page_state = _observe_state(adapter)
                     break
                 if page_state in (PageState.LOGIN, PageState.BLOCKED, PageState.MANUAL):
                     break
@@ -145,7 +233,9 @@ def execute_task(settings, task: dict, run_id: str, started: str, browser_factor
             while page_state == PageState.UNKNOWN and time.monotonic() < ready_end:
                 control.wait(.25)
                 page_state = _observe_state(adapter)
-        login_end = time.monotonic() + task["login_timeout_seconds"]
+        login_end = time.monotonic() + (task["login_timeout_seconds"] if page_state == PageState.LOGIN else 0)
+        if page_state == PageState.LOGIN and task["platform"] == "jielong" and task.get("scheduled_run"):
+            raise SafetyError("接龙登录未生效，请重新扫码登录")
         if page_state == PageState.LOGIN:
             reporter.event("manual_login", level="WARNING", action="Scan/login in this task browser; no credentials are requested by the tool")
             state_store.set(run_id, task["id"], "waiting_login")
@@ -171,23 +261,40 @@ def execute_task(settings, task: dict, run_id: str, started: str, browser_factor
             return state if state in (PageState.LOGIN, PageState.UNKNOWN) else PageState.UNKNOWN
 
         page_state = observe_login(page_state)
+        if (page_state == PageState.UNKNOWN and not deferred_entry_ready
+                and task.get("scheduled_run") and "at" in task["schedule"]
+                and landing_ok(browser.url) and datetime.now(timezone.utc) < due_time(task["schedule"], datetime.fromisoformat(started))):
+            reporter.event("waiting_for_form", level="WARNING", reason="题目尚不可见，登录状态未确认，到点重新检查")
+            page_state = PageState.NOT_STARTED_HIDDEN
         while page_state in (PageState.LOGIN, PageState.UNKNOWN) and time.monotonic() < login_end:
             control.wait(.25)
             page_state = observe_login(_observe_state(adapter))
         if page_state == PageState.UNKNOWN and not landing_ok(browser.url):
             raise SafetyError("Actual URL is outside the exact approved landing URLs")
-        if page_state in (PageState.LOGIN, PageState.UNKNOWN):
-            result = TaskResult(task["id"], ResultState.NEEDS_INPUT, "Manual login is required before inspection or filling", page_state)
+        if page_state == PageState.LOGIN or (page_state == PageState.UNKNOWN and not deferred_entry_ready):
+            reason = "请先完成登录" if page_state == PageState.LOGIN else "未识别到表单或开放提示，请检查页面"
+            result = TaskResult(task["id"], ResultState.NEEDS_INPUT, reason, page_state)
+        elif page_state == PageState.CLOSED:
+            reason = ("平台已显示历史提交记录，本次未提交" if adapter.outcome() == "success"
+                      else "页面显示表单已关闭、结束或删除")
+            result = TaskResult(task["id"], ResultState.BLOCKED, reason, page_state)
         elif page_state in (PageState.BLOCKED, PageState.MANUAL):
             reason = (getattr(adapter, "manual_reason", None) if page_state == PageState.MANUAL else None)
             result = TaskResult(task["id"], ResultState.BLOCKED, reason or "Security challenge or mini-program/manual-only fields; automatic operation stopped", page_state)
         else:
-            if persisted:
+            if persisted and page_state == PageState.OPEN:
                 authorize(task, account, browser.url)
                 cookies = browser.cookies()
                 if cookies:
                     vault.save(cookies)
                     reporter.event("session_saved")
+            if (task.get("scheduled_run") or getattr(adapter, "refresh_at_due", False)) and "at" in task["schedule"]:
+                from .sessions import expiry_summary
+                summary = expiry_summary(browser.cookies(), due_time(task["schedule"], datetime.fromisoformat(started)))
+                reporter.event("session_check", summary=summary)
+                print(task["platform"], summary, flush=True)
+                page_state = _refresh_at_due(adapter, browser, task, account, started,
+                                             reporter, state_store, control, run_id, timing)
             if task["mode"] == "inspect":
                 can_parse = landing_ok(browser.url)
                 parse_end = time.monotonic() + settings.data["browser"].get("ready_timeout_seconds", 10)
@@ -197,13 +304,41 @@ def execute_task(settings, task: dict, run_id: str, started: str, browser_factor
                     if not landing_ok(browser.url):
                         break
                     form = adapter.fields()
-                reporter.event("inspection", page_state=page_state, fields=[{"name": f.label, "kind": f.kind, "required": f.required, "editable": f.editable, "choices": len(f.choices)} for f in form.fields] if form else [])
-                result = TaskResult(task["id"], ResultState.INSPECTED, "Read-only inspection after login; no input or submission", page_state, len(form.fields) if form else 0)
+                if getattr(adapter, "refresh_at_due", False) and (not form or not form.complete):
+                    issues = ", ".join(form.issues) if form and form.issues else "未读取到题目"
+                    raise SafetyError(f"问卷星题目无法完整解析：{issues}")
+                if not form or not form.complete or not form.fields:
+                    raise SafetyError("未能读取完整题目")
+                if hasattr(adapter, "prepare_fields"):
+                    form = adapter.prepare_fields()
+                    if not form.complete or not form.fields:
+                        raise SafetyError("选项读取后题目不完整")
+                rules = task.get("fields", [])
+                inspection = []
+                for question in form.fields if form else []:
+                    decision = decide(question, rules)
+                    rule = select_rule(question, rules)
+                    if (synthetic_test(task) and question.required and question.kind in ("signature", "file")
+                            and getattr(adapter, "fill_test_special", None)):
+                        decision.strategy = "合成测试签名" if question.kind == "signature" else "合成测试图片"
+                    inspection.append({
+                        "key": question.key,
+                        "name": question.label,
+                        "kind": question.kind,
+                        "required": True if rule and rule["required"] else question.required,
+                        "editable": question.editable,
+                        "choices": len(question.choices),
+                        "strategy": decision.strategy,
+                        "reason": decision.reason,
+                    })
+                reporter.event("inspection", page_state=page_state, fields=inspection)
+                result = TaskResult(task["id"], ResultState.INSPECTED, "只读检查完成，未填写或提交",
+                                    page_state, len(inspection), inspection=inspection)
             elif adapter.outcome() == "success":
                 result = TaskResult(
                     task["id"],
-                    ResultState.SUCCESS,
-                    "The approved test form already shows a confirmed submission",
+                    ResultState.BLOCKED,
+                    "平台已显示历史提交记录，本次未提交",
                     page_state,
                 )
             else:
@@ -224,35 +359,17 @@ def execute_task(settings, task: dict, run_id: str, started: str, browser_factor
         # Raw exception strings can contain credentials/URLs/HTML. Only record the type.
         result = TaskResult(task["id"], ResultState.UNKNOWN if submission_started else ResultState.FAILED, f"Operation failed ({type(exc).__name__}); inspect task evidence")
     finally:
-        unsubmitted_submit_task = task["mode"] == "submit" and not submission_started
-        hold_manual = (
-            browser is not None
-            and direct_authorized(task)
-            and (
-                unsubmitted_submit_task
-                or result.status in (
-                    ResultState.NEEDS_INPUT, ResultState.BLOCKED, ResultState.FAILED,
-                    ResultState.TIMEOUT, ResultState.UNKNOWN, ResultState.FILLED,
-                )
-            )
-        )
-        if hold_manual:
-            hold = runtime / "hold" / run_id / f"{task['id']}.hold"
-            hold.parent.mkdir(parents=True, exist_ok=True)
-            hold.write_text(f"{result.status}\n{result.reason}\n", encoding="utf-8")
-            timing.mark("manual_hold_started")
-            try:
-                while hold.exists():
-                    time.sleep(.2)
-            finally:
-                timing.mark("manual_hold_finished")
-                if hold.exists():
-                    hold.unlink()
-        if browser:
-            try:
-                browser.close()
-            except Exception as exc:
-                reporter.event("cleanup_failed", level="WARNING", error_type=type(exc).__name__)
+        if browser is not None:
+            if (submission_started and result.status == ResultState.SUCCESS
+                    and getattr(adapter, "receipt_marker", None)):
+                try:
+                    browser.close()
+                except Exception as exc:
+                    reporter.event("cleanup_failed", level="WARNING", error_type=type(exc).__name__)
+            else:
+                result.manual_handoff = True
+                browser.handoff()
+                reporter.event("manual_handoff", status=result.status)
         if lease and lease.handle:
             lease.__exit__(None, None, None)
         timing.mark("task_finished")
@@ -263,7 +380,7 @@ def execute_task(settings, task: dict, run_id: str, started: str, browser_factor
     return result
 
 
-def _form_flow(adapter, browser, task, account, started, reporter, store, control, run_id, timing, attempt=1):
+def _form_flow(adapter, browser, task, account, started, reporter, store, control, run_id, timing):
     run_started = datetime.fromisoformat(started)
     due = due_time(task["schedule"], run_started)
     refresh_count = 0
@@ -313,6 +430,8 @@ def _form_flow(adapter, browser, task, account, started, reporter, store, contro
     if not form.complete or not form.fields:
         return TaskResult(task["id"], ResultState.NEEDS_INPUT, "Form schema incomplete; configure/repair platform field selectors", page_state, len(form.fields)), False
     decisions = [decide(f, task.get("fields", [])) for f in form.fields]
+    if hasattr(adapter, "preflight"):
+        adapter.preflight(decisions)
     def check_field_scope():
         control.check()
         authorize(task, account, browser.url)
@@ -329,20 +448,29 @@ def _form_flow(adapter, browser, task, account, started, reporter, store, contro
 
     synthetic = []
     special = getattr(adapter, "fill_test_special", None)
-    direct_signature = (direct_authorized(task)
+    direct_signature = (direct_authorized(task) and synthetic_test(task)
                         and getattr(adapter, "profile", {}).get("direct_test_signature") is True)
     test_authorized = task["test_data"] and (
         not direct_authorized(task)
         and classification(task["platform"], task["url"]) == "submit_test"
         or direct_signature
     )
+    review = []
     for decision in decisions:
+        if task.get("scheduled_run") and decision.field.required is not True:
+            continue
         check_before_field()
         if decision.matched and decision.strategy != "manual":
             timing.mark("fill_started")
             reporter.event("field_fill_started", field=decision.field.label, kind=decision.field.kind)
             try:
                 adapter.fill(decision)
+                rule = select_rule(decision.field, task["fields"])
+                if decision.strategy != "exact" or (rule and rule["label"] != decision.field.label):
+                    review.append(dict(key=decision.field.key, question=decision.field.label,
+                                       rule=rule["label"] if rule else None, strategy=decision.strategy,
+                                       answer=decision.value))
+                    reporter.save_review(review)
             except Exception as exc:
                 reporter.event(
                     "field_fill_failed", level="WARNING",
@@ -353,7 +481,7 @@ def _form_flow(adapter, browser, task, account, started, reporter, store, contro
         elif (special and test_authorized
               and getattr(adapter, "profile", {}).get("synthetic_special_fields")
               and decision.field.kind in ("file", "signature")
-              and (not direct_authorized(task) or decision.field.kind == "signature")):
+              and (not direct_authorized(task) or synthetic_test(task))):
             rule = select_rule(decision.field, task.get("fields", []))
             if not rule or rule["kind"] != decision.field.kind or not should_fill(decision.field, rule):
                 continue
@@ -367,6 +495,9 @@ def _form_flow(adapter, browser, task, account, started, reporter, store, contro
                 if completed and handwriting:
                     decision.strategy = "manual"
                     decision.reason = "Synthetic test signature verified by the adapter"
+                    review.append(dict(key=decision.field.key, question=decision.field.label,
+                                       strategy="test_signature", answer=adapter.profile.get("test_signature_text") or "line"))
+                    reporter.save_review(review)
                     reporter.event("synthetic_special_completed", kind=decision.field.kind)
                 elif completed:
                     synthetic.append(decision)
@@ -448,6 +579,10 @@ def _form_flow(adapter, browser, task, account, started, reporter, store, contro
         return TaskResult(task["id"], ResultState.FILLED, "Filled and verified; submission disabled by task mode", page_state, len(form.fields)), False
     control.check()
     authorize(task, account, browser.url, submit=True)
+    if hasattr(adapter, "settle_before_verify"):
+        adapter.settle_before_verify()
+        control.check()
+        authorize(task, account, browser.url, submit=True)
     if adapter.state() != PageState.OPEN:
         raise SafetyError("Page changed before submission")
     fresh = adapter.fields()
@@ -468,34 +603,53 @@ def _form_flow(adapter, browser, task, account, started, reporter, store, contro
         return TaskResult(task["id"], ResultState.NEEDS_INPUT, "Verified submit_selector required in platform/task profile", page_state, len(form.fields)), False
     if adapter.outcome() != "unknown":
         raise SafetyError("A result signal was already visible before submit; repair result rule")
+    if hasattr(adapter, "prepare_submit"):
+        adapter.prepare_submit()
+    browser.watch_notices()
     key = receipt_key(task)
     store.claim_submission(
         key,
         task["allow_repeat"],
-        repeat_after_unknown=task.get("repeat_authorized_after_unknown", False),
+        repeat_after_unknown=explicit_repeat(task),
+        run_id=run_id,
     )
     # Persisted BEFORE any click; interruptions and exceptions cannot silently replay it.
     try:
         reporter.event("submitting")
         timing.mark("submit_started")
+        adapter.timing = timing
         adapter.submit()
         timing.mark("submit_clicked")
+        poll_confirmation = getattr(adapter, "poll_confirmation", None)
+        if poll_confirmation:
+            reporter.event("submit_click_dispatched", method="js", covered=adapter.submit_covered)
         deadline = time.monotonic() + max((task.get("success") or {}).get("timeout_seconds", 1), (task.get("rejection") or {}).get("timeout_seconds", 1))
         outcome = adapter.outcome()
         while outcome == "unknown" and time.monotonic() < deadline:
-            control.wait(.25)
+            control.check()
+            if poll_confirmation and (step := poll_confirmation()):
+                reporter.event("submit_dialog_confirmed", step=step)
+            control.wait(.1 if poll_confirmation else .25)
             outcome = adapter.outcome()
         timing.mark("submit_finished")
+        if outcome == "unknown":
+            reporter.event("unconfirmed_page", level="WARNING", notices=browser.js(r"""
+                const nodes=[...document.querySelectorAll('[role=dialog],.ant-modal-content,[role=alert],.ant-message-notice-content,[class*=error],[class*=Error],[class*=confirm]')];
+                const visible=nodes.filter(e=>e.getClientRects().length).map(e=>e.innerText||'');
+                return [...new Set([...(window.__formNotices||[]), ...visible, ...(document.body.innerText||'').split('\n')]
+                  .map(t=>t.trim()).filter(t=>t.length<=90 && /提交|确认|确定|限制|需要|填写|正确|格式|失败|勾选|同意|至少|最多|允许|选择|请输入|验证|必填|重复|不能为空/.test(t))
+                  .map(t=>t.replace(/\d{5,}/g,'***')))].slice(-18)
+            """))
         if outcome == "rejected" and (task.get("rejection") or {}).get("confirms_not_submitted") is not True:
             outcome = "unknown"
+        if outcome == "success" and (not getattr(adapter, "receipt_marker", None) or "primary_click" not in timing.points):
+            reporter.event("unverified_success_signal", level="WARNING")
+            outcome = "unknown"
         store.submission_outcome(key, outcome)
+        if outcome == "success" and getattr(adapter, "receipt_marker", None):
+            timing.mark("receipt_confirmed")
+            reporter.event("receipt_confirmed", marker=adapter.receipt_marker)
         if outcome == "rejected":
-            if attempt < task.get("submit_attempts", 1):
-                reporter.event("confirmed_rejection_retry", level="WARNING", attempt=attempt)
-                control.wait(min(3600, task["retry"]["backoff_seconds"] * 2**(attempt-1)))
-                authorize(task, account, browser.url, submit=True)
-                adapter.open(task["url"])
-                return _form_flow(adapter, browser, task, account, started, reporter, store, control, run_id, timing, attempt+1)
             return TaskResult(task["id"], ResultState.FAILED, "Configured rejection signal confirms no submission was accepted", page_state, len(form.fields)), True
         status = ResultState.SUCCESS if outcome == "success" else ResultState.UNKNOWN
         return TaskResult(task["id"], status, "Confirmed by configured success signal" if outcome == "success" else "不确定：缺少成功证据或未出现成功信号，需人工核实，禁止自动重提", page_state, len(form.fields)), True

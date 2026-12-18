@@ -39,5 +39,10 @@
     "https://docs.qq.com/form/page/EXAMPLETENCENTREADONLY": [
       "https://docs.qq.com/form/page/EXAMPLETENCENTREADONLY#/blankpage?type=not_start_collecting"
     ]
-  }
+  },
+  "REPEAT_TESTS": {},
+  "SYNTHETIC_TESTS": {},
+  "TIMED_TESTS": {},
+  "READ_ONLY_ROUTES": [],
+  "ONE_TIME_SCHEDULED_SUBMISSIONS": {}
 }

@@ -2,7 +2,6 @@
 from pathlib import Path
 import tempfile
 import shutil
-from urllib.parse import urlsplit
 from .contracts import NavigationInProgress
 from .special_fields import FORM_TEST_GLYPHS, HandwritingResult, play_handwriting, synthetic_handwriting
 from .safety import SUBMIT, SafetyError, landing_allowed
@@ -35,9 +34,10 @@ class DrissionBrowser:
         options = ChromiumOptions(read_file=False)
         # auto_port also assigns its profile; tmp_path confines that profile to this task.
         options.set_tmp_path(str(self.root))
-        options.auto_port()
+        # Stay below Windows dynamic ports and the host's excluded ranges.
+        options.auto_port(scope=(16000, 45000))
         options.set_argument("--incognito")
-        options.headless(config["headless"])
+        options.headless(False)  # Every unsuccessful form must remain available for handoff.
         if config.get("executable"):
             options.set_browser_path(config["executable"])
         options.set_timeouts(base=5, page_load=config["load_timeout_seconds"], script=10)
@@ -48,7 +48,7 @@ class DrissionBrowser:
             self.browser = Chromium(options)
             self.tab = self.browser.latest_tab
         except Exception:
-            self.close()
+            self.handoff()
             raise
 
     @property
@@ -63,8 +63,38 @@ class DrissionBrowser:
         if not self.tab.get(url, retry=0):
             raise ConnectionError("Page navigation failed")
 
-    def refresh(self):
-        self.tab.refresh()
+    def watch_notices(self):
+        self.js(r"""
+        const messages = window.__formNotices = [];
+        const observer = new MutationObserver(changes=>{
+          for(const change of changes){
+            for(const node of change.addedNodes){
+              const text=(node.innerText||node.textContent||'').trim();
+              if(text && text.length<=90 && messages.length<40 && !messages.includes(text))
+                messages.push(text);
+            }
+          }
+        });
+        observer.observe(document.body,{childList:true,subtree:true});
+        setTimeout(()=>observer.disconnect(),30000);
+        """)
+
+    def prepare_tab(self):
+        self._standby = self.browser.new_tab()
+        self.browser.activate_tab(self.tab.tab_id)
+
+    def fresh_tab(self):
+        standby = getattr(self, "_standby", None)
+        if standby is None:
+            self.tab = self.browser.new_tab()
+        else:
+            if standby.url not in ("about:blank", ""):
+                raise SafetyError("预备标签页已被使用，保留现场")
+            self.tab, self._standby = standby, None
+            self.browser.activate_tab(self.tab.tab_id)
+
+    def refresh(self, *, ignore_cache=False):
+        self.tab.refresh(ignore_cache=ignore_cache)
 
     def js(self, script: str, *args):
         from DrissionPage.errors import ContextLostError
@@ -93,28 +123,6 @@ class DrissionBrowser:
 
     def pointer_click(self, selector: str):
         self.tab.actions.click(self.tab.ele(f"css:{selector}"))
-
-    def draw_test_handwriting(self, selector: str, text: str, *, test_authorized: bool,
-                              fast: bool = False, cursive: bool = True) -> HandwritingResult:
-        if not test_authorized:
-            return HandwritingResult("manual_required", [], "Synthetic handwriting test not authorized")
-        url = urlsplit(self.url)
-        if (url.scheme, url.hostname) != ("http", "127.0.0.1"):
-            return HandwritingResult("unsupported", [], "Handwriting playback is limited to the local test fixture")
-        canvases = self.tab.eles(f"css:{selector}")
-        if len(canvases) != 1 or not canvases[0].states.is_displayed:
-            return HandwritingResult("unsupported", [], "Expected one visible test canvas")
-        canvas = canvases[0]
-        if canvas.tag != "canvas" or canvas.attr("data-test-handwriting") != "true":
-            return HandwritingResult("unsupported", [], "Canvas is not marked for handwriting tests")
-        result = synthetic_handwriting(text, *canvas.rect.size, test_authorized=True, cursive=cursive)
-        if fast and result.strokes:
-            self.tab.scroll.to_see(canvas)
-            left, top = canvas.rect.viewport_location
-            self._draw_fast_strokes(result, left, top)
-            return result
-        play_handwriting(self.tab.actions, canvas, result)
-        return result
 
     def draw_form_test_handwriting(self, platform, canvas, actions, check, *, test_authorized,
                                    cursive=True, text=FORM_TEST_GLYPHS, require_authorized_landing=True,
@@ -212,6 +220,14 @@ class DrissionBrowser:
             return str(self.tab.get_screenshot(path=str(Path(path).parent), name=Path(path).name))
         finally:
             self.js("document.getElementById(arguments[0])?.remove();", marker)
+
+    def handoff(self):
+        # Leave Chromium and its isolated profile intact. The worker exits
+        # without sending Browser.close or accepting any pending dialog.
+        try:
+            print("程序已停止操作，不会关闭浏览器。请人工核对后自行关闭。", flush=True)
+        except (OSError, ValueError):
+            pass  # A closed terminal must not interrupt result persistence.
 
     def close(self):
         if self.browser:

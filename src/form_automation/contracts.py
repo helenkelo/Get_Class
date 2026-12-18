@@ -77,6 +77,8 @@ class TaskResult:
     fields: int = 0
     evidence: list[str] = field(default_factory=list)
     timing: dict = field(default_factory=dict)
+    inspection: list[dict] = field(default_factory=list)
+    manual_handoff: bool = False
 
 
 class BrowserPort(Protocol):
